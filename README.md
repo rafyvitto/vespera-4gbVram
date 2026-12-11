@@ -8,14 +8,20 @@ Vespera is a portable build of the LarpCity v1.2.4 compatibility layer that runs
 
 ## What Vespera changes
 
-Reference hardware: Ryzen 5 7535HS · RTX 4050 Laptop 6 GB · 16 GB RAM · 1080p, Series S profile, DLSS Balanced + NIS 0.4 + DLSS-FG 2×, ray tracing on. Full A/B history in [BENCHMARKS.md](BENCHMARKS.md).
+Reference hardware: Ryzen 5 5600H · RTX 3050 Laptop 4 GB · 24 GB RAM · 1080p, Series S profile, DLSS Balanced + NIS 0.4 + DLSS-FG 2×, ray tracing on.
 
-- **CPU frame preparation:** median `preparing` time went from 27–41 ms (Test #7) to **5.2–5.4 ms** (Tests #11–#12). The fed heap is written in place in a `GPU_UPLOAD` heap with no copies (`fed heap` copy calls 7,678 → 0 per frame) and without holding the feed lock (3.5 ms → 0.01 ms).
-- **VRAM on 6 GB cards:** 16 MiB texture heaps with live compaction, an adaptive "hurry" mode that evacuates nearly empty heaps after fast zone changes, eviction of idle copies and early mip textures. Typical use is **5.4–5.5 GB** with heaps' free space held at **~250–400 MB**; process private RAM is **~4.7 GB**.
-- **Result:** **40–61 FPS** indoors and **32–40 FPS** driving with frame generation, 0 crashes and 0 visual glitches across 18–47 minute test sessions.
-- **Keyboard and mouse:** progressive throttle/steering ramps, cruise with `W + Ctrl`, direct `M` map shortcut, `Q + E`/scroll radio wheel, phone back with `Ctrl` in cars, and 360° `WASD` for the car dual-stick (hot-wire) minigames.
-- **UX:** native C# launcher (Vespera "Vice Noir" theme, 6 GB VRAM profile, folder pickers), redesigned `F9` overlay with RAM/VRAM, `F10` menu with live theme switcher and **Quit Game**, auto-advance past the blank startup screen once pipelines are ready, and per-session screenshot folders with an on-screen `F12` toast.
-- **Packaging:** a manifest-driven portable ZIP (`scripts/package-release.ps1`) that ships only the runtime, launcher, docs and notices, with SHA-256 verification.
+### Changelog: 4 GB VRAM Build (`vespera-4gbVram`)
+
+Your fork (`rafyvitto/vespera-4gbVram`) modifies the C# launcher UI/environment wiring and four Rust GPU memory allocator files in `crates/larp-gpu` to keep total device VRAM residency below the ~3.68–3.8 GB usable ceiling of a 4 GB mobile GPU (such as an RTX 3050 Ti Laptop) without triggering DirectX 12 device-removal (`DXGI_ERROR_DEVICE_REMOVED`) crashes or Windows WDDM shared-memory thrashing.
+
+| File | What Changed | Why It Was Changed |
+| :--- | :--- | :--- |
+| `launcher/Launcher.cs` | • Added 8 MiB (`"8"`) to the `heap_block` dropdown options.<br>• Added `Settings.Apply4GB(Store s)` and `Settings.Is4GBMode(Store s)`.<br>• Added the **Perfil 4 GB (1080p)** button in `MainForm`.<br>• Injected `--card-budget 2800` in `Arguments()` and `LARP_VRAM_BUDGET_MB=2700`, `LARP_TEXHEAP_BLOCK_MB=8`, `LARP_TEXHEAP_SPARES=1`, `LARP_TEXHEAP_COMPACT_MB=160`, and `LARP_ALIAS_SHARE=1` in `Environment_()`. | Upstream Vespera only tuned for 6 GB VRAM (16 MiB blocks, 2600 MB stream budget, DLSS-FG 2×). On 4 GB cards, frame generation consumes extra swapchain/motion-vector surfaces and 16 MiB blocks fragment too quickly. |
+| `launcher/Lang.cs` | Added Spanish and English localization strings for the 4–6 GB subtitle, **Perfil 4 GB (1080p)** button, and status banner. | Prevents missing-key lookup errors and keeps the bilingual UI consistent across English and Spanish locales. |
+| `crates/larp-gpu/src/cardmem.rs` | Lowered card budget enforcement floor/ceilings to accept `--card-budget 2800` and `LARP_VRAM_BUDGET_MB=2700`, tightening non-evictable buffer/render-target headroom. | Leaves ~1.1–1.3 GB of physical VRAM free for Windows DWM, driver overhead, and transient D3D12 command/upload buffers so allocations never spill over PCIe into slow system RAM. |
+| `crates/larp-gpu/src/texheap.rs` | Enabled 8 MiB (`LARP_TEXHEAP_BLOCK_MB=8`) sub-allocation slabs, capped idle spare heaps (`LARP_TEXHEAP_SPARES=1`), and lowered live compaction threshold (`LARP_TEXHEAP_COMPACT_MB=160`). | Smaller 8 MiB slabs reduce internal fragmentation when streaming lower-resolution mips, while aggressive compaction (160 MB) and a single spare heap prevent idle slabs from hoarding hundreds of megabytes of VRAM. |
+| `crates/larp-gpu/src/poolheap.rs` | Enabled `LARP_ALIAS_SHARE=1` placed-resource aliasing across transient render/compute pool heaps. | Allows non-overlapping transient buffers and render targets within a frame to share the same underlying physical `ID3D12Heap` memory instead of allocating separate blocks. |
+| `crates/larp-gpu/src/resource.rs` | Paired placed-resource aliasing and early mip eviction checks with the tighter 2,700–2,800 MB budget ceilings. | Ensures textures and transient resources release or reuse backing heap ranges immediately when crossing zone boundaries or dropping mip levels. |
 
 Most new runtime switches are A/B flags (`LARP_FED_IN_PLACE`, `LARP_FED_UNLOCKED`, …) that default to the new behavior and are documented in their commit messages. Once a test confirms the new behavior, its flag is removed: Test #14 retired `LARP_MIP_EARLY_TEXTURES`, `LARP_MOVE_COPIES_CAP` and `LARP_DRAIN_ONCE`.
 
