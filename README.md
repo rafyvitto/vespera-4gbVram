@@ -12,7 +12,7 @@ Reference hardware: Ryzen 5 5600H · RTX 3050 Laptop 4 GB · 24 GB RAM · 1080p,
 
 ### Changelog: 4 GB VRAM Build (`vespera-4gbVram`)
 
-Your fork (`rafyvitto/vespera-4gbVram`) modifies the C# launcher UI/environment wiring and four Rust GPU memory allocator files in `crates/larp-gpu` to keep total device VRAM residency below the ~3.68–3.8 GB usable ceiling of a 4 GB mobile GPU (such as an RTX 3050 Ti Laptop) without triggering DirectX 12 device-removal (`DXGI_ERROR_DEVICE_REMOVED`) crashes or Windows WDDM shared-memory thrashing.
+This fork (`rafyvitto/vespera-4gbVram`) modifies the C# launcher UI/environment wiring and four Rust GPU memory allocator files in `crates/larp-gpu` to keep total device VRAM residency below the ~3.68–3.8 GB usable ceiling of a 4 GB mobile GPU (such as an RTX 3050 Ti Laptop) without triggering DirectX 12 device-removal (`DXGI_ERROR_DEVICE_REMOVED`) crashes or Windows WDDM shared-memory thrashing.
 
 | File | What Changed | Why It Was Changed |
 | :--- | :--- | :--- |
