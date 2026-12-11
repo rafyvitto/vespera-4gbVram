@@ -119,7 +119,8 @@ pub(crate) struct Figures {
 /// [`Figures::squeeze`] at the wall.
 pub(crate) const SQUEEZE_FULL: u64 = 1024;
 /// The wall ([`Figures::wall`]) lies this far under the card's own memory.
-const WALL_MARGIN: u64 = 256 << 20;
+const WALL_MARGIN: u64 = 512 << 20;
+const CARD_4GB: u64 = 4608 << 20;
 /// The wall past the budget where the card's own memory is not known, or
 /// leaves no room past the budget.
 const WALL_PAST_BUDGET: u64 = 512 << 20;
@@ -184,7 +185,7 @@ const MARGIN_LEAST: u64 = 256 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 /// The least reserve on a small card ([`reserve_for`]).
-const RESERVE_LEAST_SMALL: u64 = 96 << 20;
+const RESERVE_LEAST_SMALL: u64 = 48 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -217,12 +218,28 @@ fn look() -> (Option<Figures>, u64) {
     }
     let asked = ASKED.load(Relaxed);
     static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let dedicated = *DEDICATED.get_or_init(|| host.adapter_memory());
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-        dedicated,
+    let dedicated = *DEDICATED.get_or_init(|| {
+        let mem = host.adapter_memory();
+        if mem != 0 && mem <= CARD_4GB {
+            // Default to 1 mip drop on 4 GB VRAM unless the user already configured it.
+            let _ = TEXTURE_DROP.compare_exchange(0, 1, Relaxed, Relaxed);
+        }
+        mem
+    });
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        let auto_cap = if dedicated != 0 && dedicated <= CARD_4GB {
+            // Reserve ~950 MiB for Windows DWM, swapchain, and driver overhead on 4 GB cards.
+            dedicated.saturating_sub(950 << 20)
+        } else {
+            system
+        };
+        let eff_system = system.min(auto_cap);
+        Figures {
+            budget: if asked == 0 { eff_system } else { eff_system.min(asked) },
+            system,
+            used,
+            dedicated,
+        }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -353,7 +370,8 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let pct = if f.dedicated != 0 && f.dedicated <= CARD_4GB { 65 } else { 80 };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= (f.budget / 100) * pct;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -408,7 +426,11 @@ pub(crate) fn copies_pressure_for(figures: Option<Figures>, small: bool) -> Copi
 /// Nine tenths of `target`: where the copies' pressure begins on a small
 /// card, and from where a cold copy is made in the PC's memory.
 fn near_target(target: u64) -> u64 {
-    target / 10 * 9
+    if crate::texheap::policy().block <= (8 << 20) {
+        target / 10 * 8
+    } else {
+        target / 10 * 9
+    }
 }
 
 /// The pressure on the copies now ([`copies_pressure_for`] with this

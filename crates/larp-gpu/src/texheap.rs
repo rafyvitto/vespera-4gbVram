@@ -194,13 +194,16 @@ pub(crate) struct Asked<'a> {
 /// the defaults as before (nothing moved unless asked). Past the target a
 /// pool keeps [`crate::cardmem::SPARES_TIGHT`] empty heaps either way.
 pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
+    const CARD_4GB: u64 = 4608 << 20;
     let small = dedicated != 0 && dedicated <= SMALL_CARD;
+    let is_4gb = dedicated != 0 && dedicated <= CARD_4GB;
+    let default_block = if is_4gb { 8 << 20 } else if small { SMALL_CARD_BLOCK } else { DEFAULT_BLOCK };
     let block = asked
         .block_mb
         .map(str::trim)
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
-        .map_or(if small { SMALL_CARD_BLOCK } else { DEFAULT_BLOCK }, |mb| mb << 20);
+        .map_or(default_block, |mb| mb << 20);
     let release = match asked.release.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
@@ -211,18 +214,20 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
         .map(str::trim)
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| (1..=crate::cardmem::SPARES_ROOM).contains(n))
-        .unwrap_or(crate::cardmem::SPARES_TIGHT);
+        .unwrap_or(if is_4gb { 1 } else { crate::cardmem::SPARES_TIGHT });
+    let room_budget = if is_4gb { 32 << 20 } else { SMALL_CARD_ROOM_BYTES };
     let room_spares = if small {
-        ((SMALL_CARD_ROOM_BYTES / block) as usize).clamp(tight_spares, crate::cardmem::SPARES_ROOM)
+        ((room_budget / block) as usize).clamp(tight_spares, crate::cardmem::SPARES_ROOM)
     } else {
         crate::cardmem::SPARES_ROOM.max(tight_spares)
     };
+    let default_compact = if is_4gb { 160 } else if small { SMALL_CARD_COMPACT_MB } else { 0 };
     let compact = asked
         .compact_mb
         .map(str::trim)
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|mb| *mb <= COMPACT_MOST_MB)
-        .unwrap_or(if small { SMALL_CARD_COMPACT_MB } else { 0 })
+        .unwrap_or(default_compact)
         << 20;
     Policy { small, block, release, tight_spares, room_spares, compact }
 }

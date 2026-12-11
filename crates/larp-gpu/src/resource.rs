@@ -483,10 +483,7 @@ fn twin_texture(
     d.alignment = 0;
     d.flags = UNORDERED;
     d.format = if stencil { R8_TYPELESS } else { typeless };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
+    let heap = select_texture_heap(&d, false);
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
@@ -2227,6 +2224,53 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// 4 GB VRAM soft budget (~2.65 GiB for committed/twin textures; leaves ~1.35 GiB
+/// for Windows DWM, swapchain, render targets, depth buffers, and `texheap`/`poolheap`).
+/// Override with `LARP_VRAM_BUDGET_MB` (e.g., `2700`).
+fn vram_budget_bytes() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let mb = std::env::var("LARP_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2700);
+        tracing::info!(budget_mb = mb, "vram: 4GB budget cap active");
+        mb << 20
+    })
+}
+
+/// Returns `D3D12_HEAP_TYPE_DEFAULT` (dedicated VRAM) while under budget or for
+/// high-bandwidth Render Targets / Depth-Stencil buffers (`flags & 0x3 != 0`).
+/// Once `HOST_TEXTURES[1]` approaches the 4 GB cap, non-RT/non-depth textures
+/// spill into `D3D12_HEAP_TYPE_CUSTOM` (`POOL_L0` / 24 GB host DDR4 RAM).
+fn select_texture_heap(
+    desc: &ResourceDesc,
+    force_system_ram: bool,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const RT_OR_DEPTH: u32 = 0x1 | 0x2;
+    let is_rt_or_depth = (desc.flags & RT_OR_DEPTH) != 0;
+    let used = HOST_TEXTURES[1].load(Relaxed);
+    let budget = vram_budget_bytes();
+
+    if !force_system_ram && (is_rt_or_depth || used < budget) {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        }
+    }
+}
+
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2258,10 +2302,7 @@ fn host_texture(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
+    let heap = select_texture_heap(&d, false);
     // For `crate::host::note_texture`: a title's texture object, or one made
     // for a texture the title placed in memory itself.
     let what = if title.is_some() { "texture" } else { "placed texture" };
@@ -2355,7 +2396,7 @@ fn host_texture(
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
-        let made = unsafe {
+        let mut made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -2367,6 +2408,22 @@ fn host_texture(
                 &mut texture,
             )
         };
+        if made.is_err() && heap.Type == D3D12_HEAP_TYPE_DEFAULT {
+            let sys_heap = select_texture_heap(&d, true);
+            texture = None;
+            made = unsafe {
+                device.CreateCommittedResource3(
+                    &sys_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+        }
         made.map(|()| texture)
     };
     let mut made = make(&casts);
@@ -3164,9 +3221,12 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
 fn texture_at_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        let on = match std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref() {
+            Some(v) => parse_texture_at_cache(Some(v)),
+            None => true,
+        };
         if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+            tracing::info!("resource: per-thread texture_at cache enabled");
         }
         on
     })

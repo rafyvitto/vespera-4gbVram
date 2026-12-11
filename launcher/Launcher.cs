@@ -531,9 +531,9 @@ namespace Larp
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
                 budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, la mitad de la memoria en las de 8 GB, un tercio en las de 4 GB y el de la consola en las de 10 GB o más."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
-                new string[] { "auto", "16", "32", "64" }, new string[] { "Auto", "16 MiB", "32 MiB", "64 MiB" },
+                new string[] { "auto", "8", "16", "32", "64" }, new string[] { "Auto", "8 MiB", "16 MiB", "32 MiB", "64 MiB" },
                 "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
-                { Env = "LARP_TEXHEAP_BLOCK_MB", Sets = new string[] { null, "16", "32", "64" } });
+                { Env = "LARP_TEXHEAP_BLOCK_MB", Sets = new string[] { null, "8", "16", "32", "64" } });
             list.Add(new Opt(Group.Advanced, "kept_mips", "Caché de mips (MiB)", "auto",
                 new string[] { "auto", "128", "160", "256", "512" }, new string[] { "Auto", "128", "160", "256", "512" },
                 "Memoria que Vespera puede conservar para reutilizar niveles de detalle de texturas que ya salieron de la vista.")
@@ -685,8 +685,35 @@ namespace Larp
             Apply6GB(s, Recommended.Fps(Machine.RamGB(), Environment.ProcessorCount), fg);
         }
 
+        public static void Apply4GB(Store s)
+        {
+            double vram;
+            string card = Machine.Card(out vram) ?? "";
+            string upscaler = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr";
+            s.Set("vram_profile", "4gb");
+            s.Set("console", "series-s");
+            s.Set("resolution", "1920x1080");
+            s.Set("fps", "30");
+            s.Set("stream_budget", "1800");
+            s.Set("raytracing", "series-s-6gb");
+            s.Set("upscaler", upscaler);
+            s.Set("upscaler_mode", "performance");
+            s.Set("sharpening", "0.3");
+            s.Set("textures", "1 level down");
+            s.Set("kept_mips", "128");
+            s.Set("audio_lock", "on");
+            s.Set("heap_block", "8");
+            s.Set("close_on_play", "on");
+            s.Set("framegen", "off");
+            s.Set("reflex", "on");
+            s.Set("keyboard_driving", "on");
+            s.Set("prompts", "keys");
+            s.Save();
+        }
+
         public static void Apply6GB(Store s, string fps, bool frameGeneration)
         {
+            s.Set("vram_profile", "6gb");
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
             s.Set("fps", fps);
@@ -841,12 +868,22 @@ namespace Larp
 
         // larp.exe's arguments for a run. With the intro on auto it is played on a first run (cache, the run's
         // cache folder, holds no pipelines made to the end: FirstRun) and skipped after.
+        public static bool Is4GBMode(Store s)
+        {
+            string mode = s.Get("vram_profile", "");
+            if (mode == "4gb") return true;
+            if (mode == "6gb") return false;
+            double vram;
+            return Machine.Card(out vram) != null && vram > 0 && vram <= 4.5;
+        }
+
         public static string Arguments(Store s, Opt[] opts, string cache = null)
         {
             string budget = Value(s, opts, "stream_budget");
             string intro = Value(s, opts, "intro");
             bool play = intro == "play" || (intro == "auto" && FirstRun(cache));
-            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + " --execute" + (play ? "" : " -- -skipToIIS");
+            string cardBudget = Is4GBMode(s) ? " --card-budget 2800" : "";
+            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + cardBudget + " --execute" + (play ? "" : " -- -skipToIIS");
         }
 
         // The file larp writes in the cache's pipelines folder once the pipelines of the title's menu are all made.
@@ -879,6 +916,14 @@ namespace Larp
                 string v = o.Of(s);
                 if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
                 if (v != null) env[o.Env] = v;
+            }
+            if (Is4GBMode(s))
+            {
+                env["LARP_VRAM_BUDGET_MB"] = "2700";
+                if (!env.ContainsKey("LARP_TEXHEAP_BLOCK_MB")) env["LARP_TEXHEAP_BLOCK_MB"] = "8";
+                env["LARP_TEXHEAP_SPARES"] = "1";
+                env["LARP_TEXHEAP_COMPACT_MB"] = "160";
+                env["LARP_ALIAS_SHARE"] = "1";
             }
             foreach (string item in ExtraItems(s.Get("extra", "")))
             {
@@ -1035,7 +1080,7 @@ namespace Larp
         readonly Opt[] opts = Settings.Options();
         readonly TextBox gameBox;
         readonly Notice status;
-        readonly Button play, advanced, preset, check, update;
+        readonly Button play, advanced, preset, preset4, check, update;
 
         public const string Author = "JonathanMXO";
 
@@ -1095,11 +1140,11 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 88;
-            Theme.Header(this, m, 24, "VESPERA", L.T("Vice Noir · Optimizado para 6 GB de VRAM · Usa tu propia copia del juego"), Author, 456);
+            Theme.Header(this, m, 24, "VESPERA", L.T("Vice Noir · Optimizado para 4-6 GB de VRAM · Usa tu propia copia del juego"), Author, 340);
             advanced = Theme.Button(L.T("Avanzado..."), Theme.GearMark);
-            advanced.SetBounds(m + full - 128, 28, 128, 34);
+            advanced.SetBounds(m + full - 118, 28, 118, 34);
             preset = Theme.Button(L.T("Perfil 6 GB (1080p)"), Theme.ChipMark);
-            preset.SetBounds(advanced.Left - 8 - 200, 28, 200, 34);
+            preset.SetBounds(advanced.Left - 8 - 172, 28, 172, 34);
             preset.Click += delegate
             {
                 Settings.Apply6GB(store);
@@ -1107,6 +1152,16 @@ namespace Larp
                 Fill();
                 status.Say(L.F("Perfil de 6 GB aplicado: DLSS en Rendimiento, {0} fps y generación de fotogramas {1}.", store.Get("fps", "30"),
                     store.Get("framegen", "off") == "off" ? L.T("desactivada") : store.Get("framegen", "2x")), Tone.Good);
+            };
+            preset4 = Theme.Button(L.T("Perfil 4 GB (1080p)"), Theme.ChipMark);
+            preset4.SetBounds(preset.Left - 8 - 172, 28, 172, 34);
+            preset4.Click += delegate
+            {
+                Settings.Apply4GB(store);
+                Push();
+                Fill();
+                status.Say(L.F("Perfil de 4 GB aplicado: {0} en Rendimiento, streaming 1800 MB, bloques de 8 MiB, 30 fps y generación de fotogramas desactivada.",
+                    store.Get("upscaler", "dlss") == "dlss" ? "DLSS" : "FSR"), Tone.Good);
             };
             advanced.Click += delegate
             {
@@ -1204,7 +1259,7 @@ namespace Larp
             whole.SetToolTip(logs, L.T("Abrir registros"));
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             Summarize();
-            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, fluxer, telegram, advanced, preset, check, update, captures, logs });
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, fluxer, telegram, advanced, preset, preset4, check, update, captures, logs });
             ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;
@@ -1250,7 +1305,7 @@ namespace Larp
         }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
-        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
+        void Busy(bool on) { play.Enabled = advanced.Enabled = preset.Enabled = preset4.Enabled = check.Enabled = update.Enabled = main.Enabled = picture.Enabled = !on; }
 
         // A channel's button: opens its page in the browser; its line in the help card.
         void Link(Button b, HelpPane help, string url, string about)
