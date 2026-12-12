@@ -119,7 +119,7 @@ pub(crate) struct Figures {
 /// [`Figures::squeeze`] at the wall.
 pub(crate) const SQUEEZE_FULL: u64 = 1024;
 /// The wall ([`Figures::wall`]) lies this far under the card's own memory.
-const WALL_MARGIN: u64 = 512 << 20;
+const WALL_MARGIN: u64 = 640 << 20;
 const CARD_4GB: u64 = 4608 << 20;
 /// The wall past the budget where the card's own memory is not known, or
 /// leaves no room past the budget.
@@ -228,8 +228,8 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.figures = host.video_memory().map(|[system, used, ..]| {
         let auto_cap = if dedicated != 0 && dedicated <= CARD_4GB {
-            // Reserve ~950 MiB for Windows DWM, swapchain, and driver overhead on 4 GB cards.
-            dedicated.saturating_sub(950 << 20)
+            // Reserve ~1150 MiB for Windows DWM, swapchain, driver, and headroom on 4 GB cards.
+            dedicated.saturating_sub(1150 << 20)
         } else {
             system
         };
@@ -359,7 +359,12 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let cap = if f.dedicated != 0 && f.dedicated <= CARD_4GB {
+        (f.target() / 100) * 85
+    } else {
+        f.target()
+    };
+    f.used + grown + bytes <= cap
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -370,7 +375,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let pct = if f.dedicated != 0 && f.dedicated <= CARD_4GB { 65 } else { 80 };
+    let pct = if f.dedicated != 0 && f.dedicated <= CARD_4GB { 60 } else { 80 };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= (f.budget / 100) * pct;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);

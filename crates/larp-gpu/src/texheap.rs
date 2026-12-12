@@ -215,13 +215,13 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| (1..=crate::cardmem::SPARES_ROOM).contains(n))
         .unwrap_or(if is_4gb { 1 } else { crate::cardmem::SPARES_TIGHT });
-    let room_budget = if is_4gb { 32 << 20 } else { SMALL_CARD_ROOM_BYTES };
+    let room_budget = if is_4gb { 16 << 20 } else { SMALL_CARD_ROOM_BYTES };
     let room_spares = if small {
         ((room_budget / block) as usize).clamp(tight_spares, crate::cardmem::SPARES_ROOM)
     } else {
         crate::cardmem::SPARES_ROOM.max(tight_spares)
     };
-    let default_compact = if is_4gb { 160 } else if small { SMALL_CARD_COMPACT_MB } else { 0 };
+    let default_compact = if is_4gb { 96 } else if small { SMALL_CARD_COMPACT_MB } else { 0 };
     let compact = asked
         .compact_mb
         .map(str::trim)

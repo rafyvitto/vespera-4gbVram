@@ -2233,7 +2233,7 @@ fn vram_budget_bytes() -> u64 {
         let mb = std::env::var("LARP_VRAM_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2700);
+            .unwrap_or(2050);
         tracing::info!(budget_mb = mb, "vram: 4GB budget cap active");
         mb << 20
     })

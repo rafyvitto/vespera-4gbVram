@@ -619,7 +619,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             CreationNodeMask: 1,
             VisibleNodeMask: 1,
         };
-        let use_vram = !split_for_4gb || n == 0;
+        let is_rt_ds_heap = flags[n] == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
+            || flags[n] == D3D12_HEAP_FLAG_NONE;
+        let use_vram = !split_for_4gb || is_rt_ds_heap;
         let mut desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: if use_vram {
