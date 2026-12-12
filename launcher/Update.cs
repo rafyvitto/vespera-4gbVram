@@ -33,7 +33,7 @@ namespace Larp
     static class Updater
     {
         // Where releases are read: GitHub, or a folder in the tests (file:// URLs work the same way).
-        public static string Base = "https://github.com/JonathanMXO/vespera/releases";
+        public static string Base = "https://api.github.com/repos/rafyvitto/vespera-4gbVram";
         public const string Manifest = "vespera-update.txt";
 
         // The project's public key (its private half: D:\GAME_TITLE_DEV\keys\vespera-update-key.xml on the release
@@ -141,13 +141,91 @@ namespace Larp
         // when it cannot be read or its signature is not the project's.
         public static Release Latest(string installed)
         {
-            string at = Base + "/latest/download/" + Manifest;
-            byte[] text = Get(at, MostText, null);
-            byte[] signature = Convert.FromBase64String(Encoding.ASCII.GetString(Get(at + ".sig", MostText, null)).Trim());
-            if (!Signed(text, signature, PublicKey)) throw new InvalidDataException("the update's signature is not the project's");
-            Release r = Parse(Encoding.UTF8.GetString(text));
-            if (r == null) throw new InvalidDataException("the update's description is not readable");
-            return Compare(r.Version, installed) > 0 ? r : null;
+            string latestSha = null;
+            string notes = FetchGitHubCommits(out latestSha);
+            if (string.IsNullOrEmpty(notes))
+                notes = FetchLocalGitCommits(out latestSha);
+            if (string.IsNullOrEmpty(notes))
+                return null;
+            return new Release
+            {
+                Version = latestSha ?? installed,
+                Tag = latestSha ?? "main",
+                Notes = notes
+            };
+        }
+
+        static string FetchGitHubCommits(out string headSha)
+        {
+            headSha = null;
+            try
+            {
+                byte[] raw = Get(Base + "/commits?per_page=6", MostText, null);
+                string json = Encoding.UTF8.GetString(raw);
+                MatchCollection shas = Regex.Matches(json, @"""sha""\s*:\s*""([0-9a-f]{7,40})""");
+                MatchCollection msgs = Regex.Matches(json, @"""commit""\s*:\s*\{[\s\S]*?""message""\s*:\s*""((?:\\.|[^""\\])*)""");
+                if (msgs.Count == 0) return null;
+                List<string> lines = new List<string>();
+                int count = Math.Min(msgs.Count, 6);
+                for (int i = 0; i < count; i++)
+                {
+                    string sha = (i < shas.Count && shas[i].Groups[1].Value.Length >= 7)
+                        ? shas[i].Groups[1].Value.Substring(0, 7)
+                        : "";
+                    if (i == 0 && sha.Length > 0) headSha = sha;
+                    string msg = Regex.Unescape(msgs[i].Groups[1].Value);
+                    int nl = msg.IndexOf('\n');
+                    if (nl >= 0) msg = msg.Substring(0, nl).Trim();
+                    lines.Add((sha.Length > 0 ? "• [" + sha + "] " : "• ") + msg);
+                }
+                return string.Join("\n", lines.ToArray());
+            }
+            catch (Exception) { return null; }
+        }
+
+        static string FetchLocalGitCommits(out string headSha)
+        {
+            headSha = null;
+            try
+            {
+                string dir = PackageRootDir();
+                while (!string.IsNullOrEmpty(dir) && !Directory.Exists(Path.Combine(dir, ".git")))
+                    dir = Path.GetDirectoryName(dir);
+                if (string.IsNullOrEmpty(dir)) return null;
+                ProcessStartInfo psi = new ProcessStartInfo("git", "log -n 6 --pretty=format:%h|%s")
+                {
+                    WorkingDirectory = dir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    string outText = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(3000);
+                    if (string.IsNullOrWhiteSpace(outText)) return null;
+                    List<string> lines = new List<string>();
+                    foreach (string rawLine in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int sep = rawLine.IndexOf('|');
+                        if (sep > 0)
+                        {
+                            string sha = rawLine.Substring(0, sep).Trim();
+                            string msg = rawLine.Substring(sep + 1).Trim();
+                            if (headSha == null) headSha = sha;
+                            lines.Add("• [" + sha + "] " + msg);
+                        }
+                    }
+                    return lines.Count > 0 ? string.Join("\n", lines.ToArray()) : null;
+                }
+            }
+            catch (Exception) { return null; }
+        }
+
+        static string PackageRootDir()
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(System.Windows.Forms.Application.ExecutablePath));
         }
 
         // The release's ZIP in root\.update, checked against its size and SHA-256; its path.
