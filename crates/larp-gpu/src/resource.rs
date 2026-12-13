@@ -2224,25 +2224,25 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
-/// 4 GB VRAM soft budget (~2.65 GiB for committed/twin textures; leaves ~1.35 GiB
-/// for Windows DWM, swapchain, render targets, depth buffers, and `texheap`/`poolheap`).
-/// Override with `LARP_VRAM_BUDGET_MB` (e.g., `2700`).
-fn vram_budget_bytes() -> u64 {
-    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Optional explicit soft cap (`LARP_VRAM_BUDGET_MB`) for committed non-RT/DS/UAV
+/// textures. When unset, L0 spillover activates automatically on 4 GB cards once
+/// DXGI L1 VRAM usage reaches `cardmem::Figures::target()`.
+fn explicit_vram_budget_bytes() -> Option<u64> {
+    static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let mb = std::env::var("LARP_VRAM_BUDGET_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2050);
-        tracing::info!(budget_mb = mb, "vram: 4GB budget cap active");
-        mb << 20
+            .and_then(|v| v.trim().parse::<u64>().ok())?;
+        tracing::info!(budget_mb = mb, "vram: explicit committed-texture budget cap active (LARP_VRAM_BUDGET_MB)");
+        Some(mb << 20)
     })
 }
 
-/// Returns `D3D12_HEAP_TYPE_DEFAULT` (dedicated VRAM) while under budget or for
-/// high-bandwidth Render Targets / Depth-Stencil buffers (`flags & 0x3 != 0`).
-/// Once `HOST_TEXTURES[1]` approaches the 4 GB cap, non-RT/non-depth textures
-/// spill into `D3D12_HEAP_TYPE_CUSTOM` (`POOL_L0` / 24 GB host DDR4 RAM).
+/// Returns `D3D12_HEAP_TYPE_DEFAULT` (dedicated L1 VRAM) for GPU-written
+/// surfaces (Render Targets, Depth-Stencil, and Unordered Access compute
+/// targets, `flags & 0x7 != 0`), or while L1 VRAM is under target.
+/// On 4 GB cards (or when `LARP_VRAM_BUDGET_MB` is exceeded), read-only
+/// committed textures spill into `D3D12_HEAP_TYPE_CUSTOM` (`POOL_L0` host RAM).
 fn select_texture_heap(
     desc: &ResourceDesc,
     force_system_ram: bool,
@@ -2250,12 +2250,14 @@ fn select_texture_heap(
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
 
-    const RT_OR_DEPTH: u32 = 0x1 | 0x2;
-    let is_rt_or_depth = (desc.flags & RT_OR_DEPTH) != 0;
-    let used = HOST_TEXTURES[1].load(Relaxed);
-    let budget = vram_budget_bytes();
+    const GPU_WRITTEN: u32 = 0x1 | 0x2 | 0x4;
+    let is_gpu_written = (desc.flags & GPU_WRITTEN) != 0;
+    let over_explicit = explicit_vram_budget_bytes().is_some_and(|cap| HOST_TEXTURES[1].load(Relaxed) >= cap);
+    let over_4gb_target = crate::cardmem::is_4gb_card()
+        && crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let spill = force_system_ram || (!is_gpu_written && (over_4gb_target || over_explicit));
 
-    if !force_system_ram && (is_rt_or_depth || used < budget) {
+    if !spill {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -2352,6 +2354,7 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    let actual_heap = std::cell::Cell::new(heap);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -2396,6 +2399,7 @@ fn host_texture(
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
+        actual_heap.set(heap);
         let mut made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
@@ -2423,6 +2427,9 @@ fn host_texture(
                     &mut texture,
                 )
             };
+            if made.is_ok() {
+                actual_heap.set(sys_heap);
+            }
         }
         made.map(|()| texture)
     };
@@ -2446,9 +2453,12 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
+                let final_heap = actual_heap.get();
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &final_heap, &t);
+                if final_heap.Type == D3D12_HEAP_TYPE_DEFAULT {
+                    if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                        crate::residency::set_resource(&host.device, &t, priority);
+                    }
                 }
             }
             name(&t, !casts.is_empty());

@@ -523,11 +523,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         heap: usize,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let split_for_4gb = std::env::var("LARP_VRAM_BUDGET_MB")
+    // Split Tier-2 alias pool heaps into RT/DS (VRAM) vs non-RT/DS (L0 RAM)
+    // only on 4 GB cards or when LARP_VRAM_BUDGET_MB explicitly asks for <= 3500 MB.
+    let split_for_4gb = match std::env::var("LARP_VRAM_BUDGET_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(2700) <= 3500;
+    {
+        Some(mb) => mb <= 3500,
+        None => crate::cardmem::is_4gb_card(),
+    };
     let one_heap = !split_for_4gb
         && unsafe {
             host.device.CheckFeatureSupport(
@@ -649,8 +653,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        if let Some(priority) = crate::residency::for_heap_pool(crate::hostmem::Pool::AliasPool) {
-            crate::residency::set_heap(&host.device, &heap, priority);
+        if desc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT {
+            if let Some(priority) = crate::residency::for_heap_pool(crate::hostmem::Pool::AliasPool) {
+                crate::residency::set_heap(&host.device, &heap, priority);
+            }
+        } else {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Low);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;

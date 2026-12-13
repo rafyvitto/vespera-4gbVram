@@ -1785,6 +1785,10 @@ struct Stored {
     /// Where its memory lies while it is kept, with the giving back
     /// (`crate::texheap::release_on`): the heap that goes back with it.
     piece: Option<crate::texheap::Piece>,
+    /// Whether this texture lives in an L0 spillover heap (system RAM) rather
+    /// than L1 VRAM: kept in [`Store::kept_l0`] so L1 VRAM pressure never
+    /// evicts it or mistakes its bytes for L1 free space.
+    in_l0: bool,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1794,10 +1798,13 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
+    /// The L1 VRAM kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
+    /// The L0 spillover kept side (system RAM), least recently kept first.
+    kept_l0: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
+    kept_l0_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -1829,8 +1836,13 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.in_l0 {
+                self.kept_l0.remove(&s.since);
+                self.kept_l0_bytes = self.kept_l0_bytes.saturating_sub(s.bytes);
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1850,8 +1862,13 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            if s.in_l0 {
+                self.kept_l0.remove(&s.since);
+                self.kept_l0_bytes = self.kept_l0_bytes.saturating_sub(s.bytes);
+            } else {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            }
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored {
@@ -1862,6 +1879,7 @@ impl Store {
             bytes: 0,
             kept_frame: 0,
             piece: None,
+            in_l0: false,
             hashes,
         });
         true
@@ -1882,9 +1900,19 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes, s.kept_frame) = (self.tick, bytes, crate::frame::current());
-        s.piece = if crate::texheap::release_on() { s.hosted.made().and_then(crate::texheap::piece_of) } else { None };
-        self.kept.insert(self.tick, name);
-        self.kept_bytes += bytes;
+        s.in_l0 = s.hosted.made().is_some_and(crate::texheap::is_l0);
+        s.piece = if !s.in_l0 && crate::texheap::release_on() {
+            s.hosted.made().and_then(crate::texheap::piece_of)
+        } else {
+            None
+        };
+        if s.in_l0 {
+            self.kept_l0.insert(self.tick, name);
+            self.kept_l0_bytes += bytes;
+        } else {
+            self.kept.insert(self.tick, name);
+            self.kept_bytes += bytes;
+        }
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1896,6 +1924,7 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_l0_to_limit();
         if self.kept.is_empty() {
             return;
         }
@@ -2031,6 +2060,22 @@ impl Store {
         }
     }
 
+    /// Bounds L0 spillover kept mip textures to their system-RAM ceiling
+    /// ([`kept_l0_limit`]): never squeezed by L1 VRAM pressure so recently
+    /// dropped high-res mips stay cached for instant camera-turn reuse.
+    fn trim_l0_to_limit(&mut self) {
+        let limit = kept_l0_limit(kept_cap());
+        while self.kept_l0_bytes > limit || (limit == 0 && !self.kept_l0.is_empty()) {
+            let Some((&since, &name)) = self.kept_l0.first_key_value() else { break };
+            self.kept_l0.remove(&since);
+            if let Some(s) = self.by_name.remove(&name) {
+                self.kept_l0_bytes = self.kept_l0_bytes.saturating_sub(s.bytes);
+                add(DROPPED, 1);
+                add(DROPPED_BYTES, s.bytes);
+            }
+        }
+    }
+
     /// Whether what is kept is all within the grace ([`in_grace`]): the
     /// least recently kept texture is recent enough, and all kept fit.
     fn graced(&self, frame: u64) -> bool {
@@ -2102,6 +2147,18 @@ mod grace_tests {
     }
 }
 
+/// Ceiling for L0 spillover kept mip textures (system RAM): respects an
+/// explicit `LARP_KEPT_MIPS_MB=0` opt-out, otherwise keeps at least 256 MiB
+/// (or the explicit cap if higher) independent of L1 VRAM squeeze.
+fn kept_l0_limit(cap: Option<u64>) -> u64 {
+    const DEFAULT_L0_KEPT: u64 = 256 << 20;
+    match cap {
+        Some(0) => 0,
+        Some(c) => c.max(DEFAULT_L0_KEPT),
+        None => DEFAULT_L0_KEPT,
+    }
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
@@ -2143,7 +2200,15 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap, squeezed_limit};
+    use super::{kept_l0_limit, kept_limit, parse_kept_cap, squeezed_limit};
+
+    #[test]
+    fn l0_kept_mip_ceiling_ignores_l1_squeeze_and_honours_opt_out() {
+        assert_eq!(kept_l0_limit(None), 256 << 20);
+        assert_eq!(kept_l0_limit(Some(160 << 20)), 256 << 20);
+        assert_eq!(kept_l0_limit(Some(512 << 20)), 512 << 20);
+        assert_eq!(kept_l0_limit(Some(0)), 0);
+    }
     use crate::cardmem::SQUEEZE_FULL;
 
     #[test]
@@ -3943,9 +4008,11 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, kept_l0, kept_l0_bytes, stored) = with_mips(|m| {
+            (m.store.kept.len(), m.store.kept_bytes, m.store.kept_l0.len(), m.store.kept_l0_bytes, m.store.by_name.len())
+        });
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
-        if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
+        if kept > 0 || kept_l0 > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
                 let heaps = crate::texheap::bytes().map_or(String::new(), |[heaps, taken]| {
                     format!(
@@ -3968,7 +4035,7 @@ pub(crate) fn line(frames: f64) {
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
                  MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
                  (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
-                 compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
+                 compare {:.1}; now {kept} kept textures ({:.1} MB L1, {kept_l0} / {:.1} MB L0), {} shown; the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
                 c[NOT_FOUND],
@@ -3983,7 +4050,8 @@ pub(crate) fn line(frames: f64) {
                 c[CHECK_DIFFERENT],
                 c[CHECK_UNCOMPARED],
                 kept_bytes as f64 / 1e6,
-                stored - kept,
+                kept_l0_bytes as f64 / 1e6,
+                stored.saturating_sub(kept + kept_l0),
             );
         }
     }

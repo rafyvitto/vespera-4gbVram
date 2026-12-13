@@ -73,7 +73,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, spill_l0: i32, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -89,6 +89,8 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_l0_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_is_l0(texture: *mut c_void) -> i32;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
     fn larp_d3d12ma_sort(heaps: *mut c_void);
@@ -115,6 +117,10 @@ pub(crate) const SMALL_CARD_BLOCK: u64 = 16 << 20;
 /// The most dedicated memory a card has for the small card's policy to be
 /// the default: 6.5 GiB, so 6 GB cards (5,920 to 6,141 MiB) and below.
 pub(crate) const SMALL_CARD: u64 = 6656 << 20;
+
+/// The most dedicated memory a card has for the 4 GB card policy to apply:
+/// 4.5 GiB, covering 4 GB GPUs (e.g. RTX 3050 Ti Mobile at ~3,962 MiB).
+pub(crate) const CARD_4GB: u64 = 4608 << 20;
 
 /// The empty heaps a pool of a small card keeps while the use is at or under
 /// the target, in bytes: [`crate::cardmem::SPARES_ROOM`] heaps of 64 MiB
@@ -154,6 +160,11 @@ pub(crate) struct Policy {
     /// into fuller ones while the use is past the target (`crate::mips`
     /// `evacuate`); 0: none are moved.
     pub(crate) compact: u64,
+    /// Whether read-only streamed textures spill into L0 system memory pools
+    /// instead of growing L1 VRAM heaps past the card's target (enabled on
+    /// 4 GB cards so full-resolution mip chains stay resident without WDDM
+    /// eviction stalls).
+    pub(crate) spill_l0: bool,
 }
 
 impl Default for Policy {
@@ -166,6 +177,7 @@ impl Default for Policy {
             tight_spares: crate::cardmem::SPARES_TIGHT,
             room_spares: crate::cardmem::SPARES_ROOM,
             compact: 0,
+            spill_l0: false,
         }
     }
 }
@@ -194,7 +206,6 @@ pub(crate) struct Asked<'a> {
 /// the defaults as before (nothing moved unless asked). Past the target a
 /// pool keeps [`crate::cardmem::SPARES_TIGHT`] empty heaps either way.
 pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
-    const CARD_4GB: u64 = 4608 << 20;
     let small = dedicated != 0 && dedicated <= SMALL_CARD;
     let is_4gb = dedicated != 0 && dedicated <= CARD_4GB;
     let default_block = if is_4gb { 8 << 20 } else if small { SMALL_CARD_BLOCK } else { DEFAULT_BLOCK };
@@ -221,7 +232,7 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
     } else {
         crate::cardmem::SPARES_ROOM.max(tight_spares)
     };
-    let default_compact = if is_4gb { 96 } else if small { SMALL_CARD_COMPACT_MB } else { 0 };
+    let default_compact = if is_4gb { 160 } else if small { SMALL_CARD_COMPACT_MB } else { 0 };
     let compact = asked
         .compact_mb
         .map(str::trim)
@@ -229,7 +240,7 @@ pub(crate) fn policy_for(dedicated: u64, asked: Asked<'_>) -> Policy {
         .filter(|mb| *mb <= COMPACT_MOST_MB)
         .unwrap_or(default_compact)
         << 20;
-    Policy { small, block, release, tight_spares, room_spares, compact }
+    Policy { small, block, release, tight_spares, room_spares, compact, spill_l0: is_4gb }
 }
 
 /// The policy chosen at the allocator's making.
@@ -296,6 +307,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         dedicated_mb = dedicated >> 20,
                         small = policy.small,
+                        spill_l0 = policy.spill_l0,
                         block_mb = policy.block >> 20,
                         release = policy.release,
                         tight_spares = policy.tight_spares,
@@ -304,14 +316,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         "placed textures: heap policy (LARP_TEXHEAP_BLOCK_MB, LARP_TEXHEAP_RELEASE, LARP_TEXHEAP_SPARES, \
                          LARP_TEXHEAP_COMPACT_MB; a card of {} MB or less: {} MB heaps, giving back, {} MB of empty \
                          heaps a pool under the target, {} MB/s of shown textures moved out of nearly empty heaps past \
-                         it)",
+                         it; a card of {} MB or less: L0 spillover for read-only streamed textures past target)",
                         SMALL_CARD >> 20,
                         SMALL_CARD_BLOCK >> 20,
                         SMALL_CARD_ROOM_BYTES >> 20,
-                        SMALL_CARD_COMPACT_MB
+                        SMALL_CARD_COMPACT_MB,
+                        CARD_4GB >> 20
                     );
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), policy.block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), policy.block, i32::from(policy.spill_l0), &mut allocator).ok()?;
                     larp_d3d12ma_spares(allocator, SPARES.load(Ordering::Relaxed));
                     Ok(Allocator(allocator))
                 })()
@@ -419,10 +432,14 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
+    if how & 8 != 0 {
+        crate::cardmem::add(crate::cardmem::PLACED_L0, 1);
+    } else {
+        match how & 3 {
+            1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+            2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+            _ => {}
+        }
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
@@ -446,6 +463,26 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// The bytes of the allocator's L0 spillover heaps (in system RAM) and, of
+/// them, those in pieces taken; `None` before the first texture.
+pub(crate) fn l0_bytes() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heaps, mut taken) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { larp_d3d12ma_l0_bytes(allocator.0, &mut heaps, &mut taken) };
+    Some([heaps, taken])
+}
+
+/// Whether `texture` was placed in an L0 spillover heap (system RAM) rather
+/// than L1 dedicated VRAM.
+pub(crate) fn is_l0(texture: &ID3D12Resource) -> bool {
+    if ALLOCATOR.get().and_then(Option::as_ref).is_none() {
+        return false;
+    }
+    // SAFETY: a live resource; the shim reads the resource's private data only.
+    unsafe { larp_d3d12ma_is_l0(texture.as_raw()) != 0 }
 }
 
 /// The pools' heaps, their count and bytes, the bytes of all the
@@ -540,9 +577,10 @@ mod policy_tests {
 
     #[test]
     fn a_6_gb_card_gets_16_mib_heaps_the_giving_back_and_bounded_spares() {
-        for dedicated in [RTX_4050_LAPTOP, 6141 * MIB, SMALL_CARD, 4096 * MIB] {
+        for dedicated in [RTX_4050_LAPTOP, 6141 * MIB, SMALL_CARD] {
             let p = policy_for(dedicated, Asked::default());
             assert!(p.small, "{dedicated}");
+            assert!(!p.spill_l0, "{dedicated}");
             assert_eq!(p.block, 16 * MIB);
             assert!(p.release);
             assert_eq!(p.tight_spares, SPARES_TIGHT);
@@ -551,6 +589,21 @@ mod policy_tests {
             assert_eq!(p.room_spares, 8);
             // Shown textures moved out of nearly empty heaps past the target.
             assert_eq!(p.compact, SMALL_CARD_COMPACT_MB << 20);
+        }
+    }
+
+    #[test]
+    fn a_4_gb_card_gets_8_mib_heaps_l0_spillover_and_tight_spares() {
+        // RTX 3050 Ti Mobile (~3,962 MiB) and nominal 4 GiB / 4.5 GiB gate.
+        for dedicated in [3962 * MIB, 4096 * MIB, CARD_4GB] {
+            let p = policy_for(dedicated, Asked::default());
+            assert!(p.small, "{dedicated}");
+            assert!(p.spill_l0, "{dedicated}");
+            assert_eq!(p.block, 8 * MIB);
+            assert!(p.release);
+            assert_eq!(p.tight_spares, 1);
+            assert_eq!(p.room_spares, 2);
+            assert_eq!(p.compact, 160 * MIB);
         }
     }
 

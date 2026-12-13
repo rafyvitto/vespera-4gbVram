@@ -119,21 +119,34 @@ pub(crate) struct Figures {
 /// [`Figures::squeeze`] at the wall.
 pub(crate) const SQUEEZE_FULL: u64 = 1024;
 /// The wall ([`Figures::wall`]) lies this far under the card's own memory.
-const WALL_MARGIN: u64 = 640 << 20;
-const CARD_4GB: u64 = 4608 << 20;
+const WALL_MARGIN: u64 = 256 << 20;
+/// On 4 GB cards (e.g. RTX 3050 Ti Mobile), keep a slightly wider margin
+/// under dedicated VRAM so WDDM never evicts critical render targets.
+const WALL_MARGIN_4GB: u64 = 384 << 20;
+/// Headroom reserved under dedicated VRAM for Windows DWM, swapchain, and
+/// driver overhead when computing the automatic budget cap on 4 GB cards.
+const AUTO_CAP_HEADROOM_4GB: u64 = 768 << 20;
 /// The wall past the budget where the card's own memory is not known, or
 /// leaves no room past the budget.
 const WALL_PAST_BUDGET: u64 = 512 << 20;
 
+/// Whether a card with `dedicated` bytes of dedicated VRAM falls in the
+/// 4 GB tier (4.5 GiB or less, non-zero).
+#[inline]
+pub(crate) const fn is_4gb(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated <= crate::texheap::CARD_4GB
+}
+
 impl Figures {
     /// Where the card's own memory runs out for this process: its whole
-    /// memory less [`WALL_MARGIN`]. Past the budget the system keeps what
-    /// does not fit on the card; near the wall it moves what the frame needs
-    /// to the PC's memory. Test #18 (a 6 GB card, 5,920 MB of its own, a
-    /// budget of 5,152): the use at 5,810 to 5,922 MB, the frame at 280 to
-    /// 335 ms on the card until the title paused.
+    /// memory less [`WALL_MARGIN`] (or [`WALL_MARGIN_4GB`] on 4 GB cards).
+    /// Past the budget the system keeps what does not fit on the card; near
+    /// the wall it moves what the frame needs to the PC's memory. Test #18 (a
+    /// 6 GB card, 5,920 MB of its own, a budget of 5,152): the use at 5,810 to
+    /// 5,922 MB, the frame at 280 to 335 ms on the card until the title paused.
     pub(crate) fn wall(&self) -> u64 {
-        let wall = self.dedicated.saturating_sub(WALL_MARGIN);
+        let margin = if is_4gb(self.dedicated) { WALL_MARGIN_4GB } else { WALL_MARGIN };
+        let wall = self.dedicated.saturating_sub(margin);
         if wall > self.budget { wall } else { self.budget.saturating_add(WALL_PAST_BUDGET) }
     }
 
@@ -185,7 +198,7 @@ const MARGIN_LEAST: u64 = 256 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 /// The least reserve on a small card ([`reserve_for`]).
-const RESERVE_LEAST_SMALL: u64 = 48 << 20;
+const RESERVE_LEAST_SMALL: u64 = 96 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -200,6 +213,29 @@ struct Look {
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+
+/// Cached adapter dedicated VRAM size (`Host::adapter_memory`), queried once.
+static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Whether the active adapter is a 4 GB VRAM card (4.5 GiB or less).
+pub(crate) fn is_4gb_card() -> bool {
+    let mem = *DEDICATED.get_or_init(|| {
+        crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory())
+    });
+    is_4gb(mem)
+}
+
+/// Computes the effective budget for `system` DXGI budget, optional launch
+/// `asked` budget, and adapter `dedicated` memory.
+fn effective_budget(system: u64, asked: u64, dedicated: u64) -> u64 {
+    let auto_cap = if is_4gb(dedicated) {
+        dedicated.saturating_sub(AUTO_CAP_HEADROOM_4GB)
+    } else {
+        system
+    };
+    let eff_system = system.min(auto_cap);
+    if asked == 0 { eff_system } else { eff_system.min(asked) }
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -217,29 +253,12 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    static DEDICATED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let dedicated = *DEDICATED.get_or_init(|| {
-        let mem = host.adapter_memory();
-        if mem != 0 && mem <= CARD_4GB {
-            // Default to 1 mip drop on 4 GB VRAM unless the user already configured it.
-            let _ = TEXTURE_DROP.compare_exchange(0, 1, Relaxed, Relaxed);
-        }
-        mem
-    });
-    l.figures = host.video_memory().map(|[system, used, ..]| {
-        let auto_cap = if dedicated != 0 && dedicated <= CARD_4GB {
-            // Reserve ~1150 MiB for Windows DWM, swapchain, driver, and headroom on 4 GB cards.
-            dedicated.saturating_sub(1150 << 20)
-        } else {
-            system
-        };
-        let eff_system = system.min(auto_cap);
-        Figures {
-            budget: if asked == 0 { eff_system } else { eff_system.min(asked) },
-            system,
-            used,
-            dedicated,
-        }
+    let dedicated = *DEDICATED.get_or_init(|| host.adapter_memory());
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+        budget: effective_budget(system, asked, dedicated),
+        system,
+        used,
+        dedicated,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -359,23 +378,19 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    let cap = if f.dedicated != 0 && f.dedicated <= CARD_4GB {
-        (f.target() / 100) * 85
-    } else {
-        f.target()
-    };
-    f.used + grown + bytes <= cap
+    f.used + grown + bytes <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
+/// under four fifths of the budget (70% on 4 GB cards so streamed textures
+/// and render targets keep L1 headroom). Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let pct = if f.dedicated != 0 && f.dedicated <= CARD_4GB { 60 } else { 80 };
+    let pct = if is_4gb(f.dedicated) { 70 } else { 80 };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= (f.budget / 100) * pct;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
@@ -559,7 +574,10 @@ pub(crate) const EVACUATE_US: usize = 17;
 /// Of those passes, the ones made in a hurry, the heaps' free space past
 /// `crate::mips` `HURRY_FROM` (`crate::mips` `pace`).
 pub(crate) const EVACUATE_HURRIED: usize = 18;
-const COUNTS: usize = 19;
+/// Read-only streamed textures spilled to L0 system memory pools past the
+/// card's target (`crate::texheap`).
+pub(crate) const PLACED_L0: usize = 19;
+const COUNTS: usize = 20;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -619,8 +637,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB, {} best fit in the fullest heaps",
+         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own, {} spilled to L0; of {} \
+         streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB, {} best fit in the fullest heaps",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -632,6 +650,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         mb(c[KEPT_DROPPED_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
+        c[PLACED_L0],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
@@ -650,6 +669,23 @@ mod tests {
     }
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_4_gb_card_reserves_headroom_and_wider_wall_margin_without_affecting_6_gb() {
+        use super::{AUTO_CAP_HEADROOM_4GB, WALL_MARGIN_4GB, effective_budget, is_4gb};
+        // RTX 3050 Ti Mobile (~3,962 MiB dedicated, ~3,350 MiB DXGI budget).
+        let dedicated = 3962 * MB;
+        assert!(is_4gb(dedicated));
+        let budget = effective_budget(3350 * MB, 0, dedicated);
+        assert_eq!(budget, dedicated - AUTO_CAP_HEADROOM_4GB);
+        let f = Figures { budget, system: 3350 * MB, used: budget, dedicated };
+        assert_eq!(f.wall(), dedicated - WALL_MARGIN_4GB);
+        assert!(f.wall() > f.budget);
+        assert!(f.target() > 2800 * MB, "target leaves ample L1 room for hot textures before L0 spill");
+        // Larger cards are untouched.
+        assert!(!is_4gb(5920 * MB));
+        assert_eq!(effective_budget(5152 * MB, 0, 5920 * MB), 5152 * MB);
+    }
 
     #[test]
     fn the_squeeze_runs_from_the_budget_to_the_wall_under_the_card_s_own_memory() {

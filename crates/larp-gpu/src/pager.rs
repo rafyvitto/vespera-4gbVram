@@ -192,7 +192,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    if SIX_GB_CARD.contains(&physical) && process_budget != 0 {
+    if (SIX_GB_CARD.contains(&physical) || FOUR_GB_CARD.contains(&physical)) && process_budget != 0 {
         return SIX_GB_STREAM_BUDGET;
     }
     let card = process_budget.min(physical);
@@ -206,6 +206,13 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     }
     (card / 3) & !0xFFFF
 }
+
+/// A 4 GB card's dedicated memory as the adapter reports it (e.g. ~3,962 MB
+/// for an RTX 3050 Ti Mobile), up to `texheap::CARD_4GB`. With `texheap` L0
+/// spillover bounding L1 VRAM, a 4 GB card streams at `SIX_GB_STREAM_BUDGET`
+/// (2,600 MB) so the title's budget fitter does not crush textures into low
+/// mipmap mode during gameplay.
+const FOUR_GB_CARD: std::ops::RangeInclusive<u64> = (3 << 30)..=crate::texheap::CARD_4GB;
 
 /// A 6 GB card's dedicated memory as the adapter reports it (5,920 MB for
 /// an RTX 4050 laptop), up to the 6,656 MB the placed textures' policy
@@ -1292,7 +1299,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    #[test]
     /// An RTX 4060's run (7,188 MB budget, 7,956 MB card): more than a 6 GB
     /// card's 2,600 MB, not the 2,396 MB a third gave it.
     #[test]
@@ -1316,8 +1322,13 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 4 << 30);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 3 << 30);
         assert_eq!(auto_stream_budget(0, 4 << 30, 8 << 30), SIX_GB_STREAM_BUDGET);
-        // Below a 6 GB card (4 GB): a third.
-        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
+        // A 4 GB card (e.g. RTX 3050 Ti Mobile at 3,962 MiB) gets 2,600 MB so
+        // the title does not force textures into low mipmap mode while texheap
+        // L0 spillover keeps L1 VRAM under target.
+        assert_eq!(auto_stream_budget(0, 3194 * MIB, 3962 * MIB), SIX_GB_STREAM_BUDGET);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), SIX_GB_STREAM_BUDGET);
+        // Sub-3 GiB cards still fall back to a third.
+        assert_eq!(auto_stream_budget(0, 2 << 30, 2 << 30), ((2u64 << 30) / 3) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1333,8 +1344,9 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 4000 * MIB, 6144 * MIB), 2600 * MIB);
         assert_eq!(auto_stream_budget(0, 5152 * MIB, 6656 * MIB), 2600 * MIB);
         assert_eq!(auto_stream_budget(1800 * MIB, 5152 * MIB, 5920 * MIB), 1800 * MIB, "an ask still stands");
-        // A 4 GB card keeps a third.
-        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4u64 << 30) / 3) & !0xFFFF);
+        // A 4 GB card streams at 2,600 MB (explicit ask still overrides).
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), SIX_GB_STREAM_BUDGET);
+        assert_eq!(auto_stream_budget(1800 * MIB, 3194 * MIB, 3962 * MIB), 1800 * MIB);
         // Just above a 6 GB card: half, as an 8 GB one.
         assert_eq!(auto_stream_budget(0, 6656 * MIB, 6657 * MIB), ((6656 * MIB) / 2) & !0xFFFF);
     }

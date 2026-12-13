@@ -529,7 +529,7 @@ namespace Larp
                 { Env = "LARP_KEYBOARD_DRIVING", Sets = new string[] { null, "1", "0" } });
             string[] budgets = { "auto", "1200", "1800", "2000", "2400", "2600", "2800", "3000", "3200", "4096" };
             list.Add(new Opt(Group.Advanced, "stream_budget", "Presupuesto de streaming (MB)", "auto",
-                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 6 GB, la mitad de la memoria en las de 8 GB, un tercio en las de 4 GB y el de la consola en las de 10 GB o más."));
+                budgets, budgets, "Memoria que puede usar GAME TITLE para cargar recursos durante el juego. Auto usa 2600 MB en tarjetas de 4 y 6 GB (con desborde L0 en 4 GB), la mitad de la memoria en las de 8 GB y el de la consola en las de 10 GB o más."));
             list.Add(new Opt(Group.Advanced, "heap_block", "Tamaño de bloques VRAM", "auto",
                 new string[] { "auto", "8", "16", "32", "64" }, new string[] { "Auto", "8 MiB", "16 MiB", "32 MiB", "64 MiB" },
                 "Tamaño de cada bloque de VRAM que Vespera reserva para texturas. Auto deja que Vespera elija el tamaño.")
@@ -694,13 +694,13 @@ namespace Larp
             s.Set("console", "series-s");
             s.Set("resolution", "1920x1080");
             s.Set("fps", "30");
-            s.Set("stream_budget", "1800");
+            s.Set("stream_budget", "2600");
             s.Set("raytracing", "series-s-6gb");
             s.Set("upscaler", upscaler);
             s.Set("upscaler_mode", "performance");
             s.Set("sharpening", "0.3");
-            s.Set("textures", "1 level down");
-            s.Set("kept_mips", "128");
+            s.Set("textures", "full");
+            s.Set("kept_mips", "160");
             s.Set("audio_lock", "on");
             s.Set("heap_block", "8");
             s.Set("close_on_play", "on");
@@ -882,7 +882,7 @@ namespace Larp
             string budget = Value(s, opts, "stream_budget");
             string intro = Value(s, opts, "intro");
             bool play = intro == "play" || (intro == "auto" && FirstRun(cache));
-            string cardBudget = Is4GBMode(s) ? " --card-budget 2800" : "";
+            string cardBudget = Is4GBMode(s) ? " --card-budget 3200" : "";
             return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + (budget == "auto" ? "" : " --stream-budget " + budget) + cardBudget + " --execute" + (play ? "" : " -- -skipToIIS");
         }
 
@@ -919,7 +919,7 @@ namespace Larp
             }
             if (Is4GBMode(s))
             {
-                env["LARP_VRAM_BUDGET_MB"] = "2700";
+                env["LARP_VRAM_BUDGET_MB"] = "2600";
                 if (!env.ContainsKey("LARP_TEXHEAP_BLOCK_MB")) env["LARP_TEXHEAP_BLOCK_MB"] = "8";
                 env["LARP_TEXHEAP_SPARES"] = "1";
                 env["LARP_TEXHEAP_COMPACT_MB"] = "160";
@@ -1160,7 +1160,7 @@ namespace Larp
                 Settings.Apply4GB(store);
                 Push();
                 Fill();
-                status.Say(L.F("Perfil de 4 GB aplicado: {0} en Rendimiento, streaming 1800 MB, bloques de 8 MiB, 30 fps y generación de fotogramas desactivada.",
+                status.Say(L.F("Perfil de 4 GB aplicado: {0} en Rendimiento, texturas completas, streaming 2600 MB con desborde L0, bloques de 8 MiB y 30 fps.",
                     store.Get("upscaler", "dlss") == "dlss" ? "DLSS" : "FSR"), Tone.Good);
             };
             advanced.Click += delegate
